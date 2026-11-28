@@ -253,3 +253,180 @@ def test_reset_clears_nodes(client):
         assert os.listdir(os.path.join(data_dir, "nodes", n, "blobs")) == []
     # 仓库样例仍在
     assert len(os.listdir(os.path.join(data_dir, "registry/blobs"))) == 5
+
+
+# ---------- 坏层（内容损坏、文件名与长度不变）场景 ----------
+
+def _corrupt_blob(path: str, size: int) -> None:
+    """把 blob 改写成同长度的坏内容（模拟节点上镜像层损坏）。"""
+    with open(path, "wb") as fh:
+        fh.write(b"\xff" * size)
+
+
+def _registry_blob(data_dir, digest):
+    return os.path.join(data_dir, "registry", "blobs", digest)
+
+
+def _node_blob(data_dir, node_id, digest):
+    return os.path.join(data_dir, "nodes", node_id, "blobs", digest)
+
+
+def test_corrupted_target_layer_is_detected_and_refetched(client):
+    """目标节点上的层内容坏了（长度不变）：重新提交应检出坏层并重传，而不是报已完成。"""
+    c, data_dir = client
+    layers, requests = _layers(c)
+    total = sum(item["size"] for item in layers)
+
+    first = c.post("/api/v1/rounds", json=requests["1_direct"]).json()
+    assert first["status"] == "completed"
+
+    # 篡改 node-0 上的第一层：文件名与长度都不变，内容坏掉
+    victim = layers[0]
+    _corrupt_blob(_node_blob(data_dir, "node-0", victim["digest"]), victim["size"])
+
+    resp = c.post("/api/v1/rounds", json=requests["1_direct"])
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    # 坏层被检出 → 只重传这一层，其余四层不重传不扣账
+    assert body["status"] == "completed"
+    assert [t["digest"] for t in body["plan"]] == [victim["digest"]]
+    assert body["plan"][0]["source"] == "registry"
+    assert body["sources"]["registry"]["sent"] == victim["size"]
+    # 规划验读：目标 5 层各读一遍（含坏层）+ 仓库上该层一遍；跳过其他节点副本
+    assert body["verified_bytes"] == total + victim["size"]
+    node0 = next(n for n in body["nodes"] if n["node_id"] == "node-0")
+    assert node0["ready"] is True
+    # 落盘内容已修复
+    from app.store import LocalStore
+    assert LocalStore.sha256_file(_node_blob(data_dir, "node-0", victim["digest"])) == victim["digest"]
+
+
+def test_registry_direct_skips_relay_copy_verification(client):
+    """仓库能直发备齐时，规划不验读任何中转副本。"""
+    c, _ = client
+    layers, requests = _layers(c)
+    total = sum(item["size"] for item in layers)
+
+    # 先让 node-0 / node-1 都持有全部层（中转场景）
+    relay = c.post("/api/v1/rounds", json=requests["2_relay"]).json()
+    assert relay["status"] == "completed"
+
+    # 新目标 node-2，仓库额度充足：应全部直发，且不去读 node-0/node-1 的副本
+    req = {
+        "layers": [{"digest": x["digest"], "size": x["size"]} for x in layers],
+        "target_node": "node-2",
+        "direction": "both",
+        "caps": {"registry": total + 100, "node-0": 0, "node-1": 0, "node-2": 0, "node-3": 0},
+    }
+    body = c.post("/api/v1/rounds", json=req).json()
+    assert body["status"] == "completed"
+    assert all(t["source"] == "registry" and t["destination"] == "node-2" for t in body["plan"])
+    # 只验读了仓库上的 5 层（node-2 上没有文件，节点副本被跳过）
+    assert body["verified_bytes"] == total
+
+
+def test_corrupted_source_replicas_are_skipped_for_good_copy(client):
+    """仓库与 node-0 的副本都坏了：规划改用完好的 node-1 副本。"""
+    c, data_dir = client
+    layers, requests = _layers(c)
+    total = sum(item["size"] for item in layers)
+
+    relay = c.post("/api/v1/rounds", json=requests["2_relay"]).json()
+    assert relay["status"] == "completed"  # node-0、node-1 各持 5 层
+
+    # 第一层在 registry 与 node-0 上都坏掉，只剩 node-1 的完好副本
+    victim = layers[0]
+    _corrupt_blob(_registry_blob(data_dir, victim["digest"]), victim["size"])
+    _corrupt_blob(_node_blob(data_dir, "node-0", victim["digest"]), victim["size"])
+
+    req = {
+        "layers": [{"digest": x["digest"], "size": x["size"]} for x in layers],
+        "target_node": "node-2",
+        "direction": "both",
+        "caps": {
+            "registry": total,
+            "node-0": total,
+            "node-1": total,
+            "node-2": 0,
+            "node-3": 0,
+        },
+    }
+    resp = c.post("/api/v1/rounds", json=req)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "completed"
+    # 坏层从 node-1 的完好副本发出，其余四层仍由仓库直发
+    by_digest = {t["digest"]: t for t in body["plan"]}
+    assert by_digest[victim["digest"]]["source"] == "node-1"
+    assert by_digest[victim["digest"]]["destination"] == "node-2"
+    assert all(
+        t["source"] == "registry" for d, t in by_digest.items() if d != victim["digest"]
+    )
+    assert body["sources"]["registry"]["sent"] == total - victim["size"]
+    assert body["sources"]["node-1"]["sent"] == victim["size"]
+    # 规划验读：仓库 5 层 + node-0 5 层 + node-1 5 层（坏副本同样被读并排除）
+    assert body["verified_bytes"] == 3 * total
+    node2 = next(n for n in body["nodes"] if n["node_id"] == "node-2")
+    assert node2["ready"] is True
+
+
+def test_copy_verification_failure_marks_interrupted_then_retry(client, monkeypatch):
+    """复制后校验失败：丢弃临时文件、记为中断、实发字节照计；重试改用完好副本成功。"""
+    c, data_dir = client
+    layers, requests = _layers(c)
+    total = sum(item["size"] for item in layers)
+
+    # node-1 先备齐 5 层，作为后续重试的完好副本来源
+    warm = dict(requests["1_direct"])
+    warm["target_node"] = "node-1"
+    assert c.post("/api/v1/rounds", json=warm).json()["status"] == "completed"
+
+    # 在第一笔传输执行前篡改该笔的来源副本（规划验证通过之后才坏）
+    store = c.app.state.store
+    original_transfer = store.transfer
+    corrupted: list[str] = []
+
+    def sabotaged_transfer(**kwargs):
+        if not corrupted:
+            corrupted.append(kwargs["digest"])
+            _corrupt_blob(_registry_blob(data_dir, kwargs["digest"]), kwargs["size"])
+        return original_transfer(**kwargs)
+
+    monkeypatch.setattr(store, "transfer", sabotaged_transfer)
+
+    req = {
+        "layers": [{"digest": x["digest"], "size": x["size"]} for x in layers],
+        "target_node": "node-0",
+        "direction": "both",
+        "caps": {
+            "registry": total + 100,
+            "node-0": 0,
+            "node-1": total,
+            "node-2": 0,
+            "node-3": 0,
+        },
+    }
+    first = c.post("/api/v1/rounds", json=req).json()
+    assert first["status"] == "interrupted"
+    bad_digest = corrupted[0]
+    bad_size = next(x["size"] for x in layers if x["digest"] == bad_digest)
+    interrupted = first["attempts"][0]["interrupted_transfer"]
+    # 复制后校验失败 → 记为中断，实发字节（整层）计入来源用量
+    assert "SHA-256" in interrupted["reason"]
+    assert interrupted["bytes_sent"] == bad_size
+    assert first["sources"]["registry"]["sent"] == bad_size
+    # 临时文件已丢弃，目标上没有该层
+    assert not os.path.exists(_node_blob(data_dir, "node-0", bad_digest))
+    assert not os.path.exists(_node_blob(data_dir, "node-0", bad_digest) + ".part")
+
+    # 重试：仓库副本已坏 → 规划改用 node-1 的完好副本，其余层仍由仓库直发
+    retry = c.post("/api/v1/rounds/retry", json={}).json()
+    assert retry["status"] == "completed", retry
+    by_digest = {t["digest"]: t for t in retry["plan"]}
+    assert by_digest[bad_digest]["source"] == "node-1"
+    # 仓库累计实发 = 失败那笔的整层 + 其余四层；node-1 转发坏层一份
+    assert retry["sources"]["registry"]["sent"] == bad_size + (total - bad_size)
+    assert retry["sources"]["node-1"]["sent"] == bad_size
+    node0 = next(n for n in retry["nodes"] if n["node_id"] == "node-0")
+    assert node0["ready"] is True
+    assert len(retry["attempts"]) == 2

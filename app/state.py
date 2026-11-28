@@ -34,6 +34,33 @@ class RoundState:
     last_note: str | None = None
 
 
+class _VerifyCache:
+    """一次请求处理内的层内容验证缓存。
+
+    同一 (holder, digest) 副本的正文最多读一遍；``bytes_read`` 累计实际验读字节数。
+    传输成功/失败后通过 :meth:`mark` 就地更新目标副本状态，避免重复读盘。
+    """
+
+    def __init__(self, store: LocalStore):
+        self._store = store
+        self._cache: dict[tuple[str, str], tuple[bool, str | None]] = {}
+        self.bytes_read = 0
+
+    def verify(self, holder: str, digest: str, size: int) -> tuple[bool, str | None]:
+        key = (holder, digest)
+        if key not in self._cache:
+            ok, reason, read = self._store.verify_blob(holder, digest, size)
+            self.bytes_read += read
+            self._cache[key] = (ok, reason)
+        return self._cache[key]
+
+    def ok(self, holder: str, digest: str, size: int) -> bool:
+        return self.verify(holder, digest, size)[0]
+
+    def mark(self, holder: str, digest: str, ok: bool, reason: str | None = None) -> None:
+        self._cache[(holder, digest)] = (ok, reason)
+
+
 class RoundManager:
     def __init__(self, store: LocalStore):
         self.store = store
@@ -107,15 +134,19 @@ class RoundManager:
     def _run_attempt(self, state: RoundState, interrupt: InterruptSpec | None) -> RoundResponse:
         request = state.request
         sizes = {layer.digest: layer.size for layer in request.layers}
-        holders = self._snapshot_holders()
         remaining = {k: state.caps[k] - state.sent.get(k, 0) for k in state.caps}
+        blocked = (
+            frozenset(tuple(link) for link in request.blocked_links)
+            if request.blocked_links
+            else frozenset()
+        )
+
+        # 规划前快照：只验读清单内的层，同一副本正文最多读一遍
+        cache = _VerifyCache(self.store)
+        holders = self._snapshot_holders(request, remaining, blocked, cache)
+        verified_bytes = cache.bytes_read
 
         try:
-            blocked = (
-                frozenset(tuple(link) for link in request.blocked_links)
-                if request.blocked_links
-                else frozenset()
-            )
             plan = plan_round(
                 layers=request.layers,
                 target_node=request.target_node,
@@ -130,7 +161,8 @@ class RoundManager:
             state.status = "infeasible"
             state.last_note = exc.reason
             # 无解：本次不传任何文件
-            return self._response(state, plan=[], feasible=False, note=exc.reason)
+            return self._response(state, plan=[], feasible=False, note=exc.reason,
+                                  verified_bytes=verified_bytes, cache=cache)
 
         attempt_no = len(state.attempts) + 1
         transfers_log: list[dict] = []
@@ -151,8 +183,13 @@ class RoundManager:
                 size=transfer.size,
                 fail_after=fail_after,
             )
-            # 已发出的字节照计（包括断流时的半成品字节）
+            # 已发出的字节照计（包括断流/校验失败时的半成品字节）
             state.sent[transfer.source] = state.sent.get(transfer.source, 0) + result.bytes_sent
+            # 就地更新验证缓存：成功落盘的层视为完好；中断的层目标上不可用
+            if result.completed and not result.interrupted:
+                cache.mark(transfer.destination, transfer.digest, True)
+            elif result.interrupted:
+                cache.mark(transfer.destination, transfer.digest, False)
             record = {
                 "index": index,
                 "source": transfer.source,
@@ -162,6 +199,8 @@ class RoundManager:
                 "bytes_sent": result.bytes_sent,
                 "status": "interrupted" if result.interrupted else "completed",
             }
+            if result.reason:
+                record["reason"] = result.reason
             transfers_log.append(record)
 
             if result.interrupted:
@@ -180,33 +219,92 @@ class RoundManager:
 
         if attempt_status == "interrupted":
             state.status = "interrupted"
+            reason = interrupted_record.get("reason") or "断流"
             note = (
                 f"第 {attempt_no} 次尝试在传输 {interrupted_record['source']} -> "
-                f"{interrupted_record['destination']} 发出 {interrupted_record['bytes_sent']} "
-                f"字节后中断，半成品已丢弃；可调用 /retry 按剩余额度重新规划"
+                f"{interrupted_record['destination']} 时中断（{reason}），"
+                f"已发 {interrupted_record['bytes_sent']} 字节照计、半成品已丢弃；"
+                f"可调用 /retry 按剩余额度重新规划"
             )
             state.last_note = note
-            return self._response(state, plan=plan, feasible=False, note=note)
+            return self._response(state, plan=plan, feasible=False, note=note,
+                                  verified_bytes=verified_bytes, cache=cache)
 
         state.status = "completed"
         state.active = False
         state.last_note = None
-        return self._response(state, plan=plan, feasible=True)
+        return self._response(state, plan=plan, feasible=True,
+                              verified_bytes=verified_bytes, cache=cache)
 
     # ---------- 快照与状态汇总 ----------
 
-    def _snapshot_holders(self) -> dict[str, frozenset[str]]:
-        holders: dict[str, frozenset[str]] = {
-            REGISTRY: frozenset(self.store.list_validated(REGISTRY))
-        }
-        for node_id in self.store.node_ids:
-            holders[node_id] = frozenset(self.store.list_validated(node_id))
-        return holders
+    def _snapshot_holders(
+        self,
+        request: RoundRequest,
+        remaining: dict[str, int],
+        blocked: frozenset[tuple[str, str]],
+        cache: _VerifyCache,
+    ) -> dict[str, frozenset[str]]:
+        """核对清单内的层，返回各来源当前持有的**完好**层集合。
 
-    def _node_layers(self, node_id: str, layers: list[LayerSpec]) -> list[LayerInfo]:
+        验读原则：
+        * 只读清单内的层；同一副本经 ``cache`` 去重，正文最多读一遍；
+        * 目标节点已有的完好层，不再核对其他副本（该层无需传输）；
+        * 仓库按原方向/链路/余额能直发备齐时，跳过所有中转副本的核对；
+        * 方向不允许发送的来源（registry 或节点）不核对。
+        """
+        target = request.target_node
+        registry_may_send = request.direction in ("registry_to_node", "both")
+        node_may_send = request.direction in ("node_to_node", "both")
+
+        holders: dict[str, set[str]] = {REGISTRY: set()}
+        for node_id in self.store.node_ids:
+            holders[node_id] = set()
+
+        # 1) 目标节点：清单内每层核对长度 + SHA-256，坏层视为缺失
+        missing: list[LayerSpec] = []
+        for layer in request.layers:
+            if cache.ok(target, layer.digest, layer.size):
+                holders[target].add(layer.digest)
+            else:
+                missing.append(layer)
+        if not missing:
+            return {k: frozenset(v) for k, v in holders.items()}
+
+        # 2) 仓库副本（仅当方向允许仓库发送时才可能用得上）
+        registry_ready: set[str] = set()
+        if registry_may_send:
+            for layer in missing:
+                if cache.ok(REGISTRY, layer.digest, layer.size):
+                    holders[REGISTRY].add(layer.digest)
+                    registry_ready.add(layer.digest)
+
+        # 3) 仓库直发即可备齐（方向、链路、余额都满足）→ 跳过所有中转副本核对
+        need = sum(layer.size for layer in missing)
+        if (
+            registry_may_send
+            and (REGISTRY, target) not in blocked
+            and len(registry_ready) == len(missing)
+            and remaining.get(REGISTRY, 0) >= need
+        ):
+            return {k: frozenset(v) for k, v in holders.items()}
+
+        # 4) 需要中转/转发：核对非目标节点上缺失层的副本（坏副本不参与规划）
+        if node_may_send:
+            for node_id in self.store.node_ids:
+                if node_id == target:
+                    continue
+                for layer in missing:
+                    if cache.ok(node_id, layer.digest, layer.size):
+                        holders[node_id].add(layer.digest)
+        return {k: frozenset(v) for k, v in holders.items()}
+
+    def _node_layers(
+        self, node_id: str, layers: list[LayerSpec], cache: _VerifyCache
+    ) -> list[LayerInfo]:
         infos: list[LayerInfo] = []
         for layer in layers:
-            ok, reason = self.store.verify_blob(node_id, layer.digest, layer.size)
+            ok, reason = cache.verify(node_id, layer.digest, layer.size)
             infos.append(
                 LayerInfo(
                     digest=layer.digest,
@@ -217,19 +315,18 @@ class RoundManager:
             )
         return infos
 
-    def _missing_at_target(self, state: RoundState) -> list[str]:
+    def _missing_at_target(self, state: RoundState, cache: _VerifyCache) -> list[str]:
+        target = state.request.target_node
         return [
             layer.digest
             for layer in state.request.layers
-            if not self.store.has_valid_layer(
-                state.request.target_node, layer.digest, layer.size
-            )
+            if not cache.ok(target, layer.digest, layer.size)
         ]
 
-    def _node_statuses(self, state: RoundState) -> list[NodeStatus]:
+    def _node_statuses(self, state: RoundState, cache: _VerifyCache) -> list[NodeStatus]:
         result: list[NodeStatus] = []
         for node_id in self.store.node_ids:
-            infos = self._node_layers(node_id, state.request.layers)
+            infos = self._node_layers(node_id, state.request.layers, cache)
             ready = all(info.present for info in infos)
             result.append(
                 NodeStatus(
@@ -258,13 +355,16 @@ class RoundManager:
         plan: list[PlannedTransfer],
         feasible: bool,
         note: str | None = None,
+        verified_bytes: int = 0,
+        cache: _VerifyCache | None = None,
     ) -> RoundResponse:
+        cache = cache or _VerifyCache(self.store)
         return RoundResponse(
             round_id=state.round_id,
             feasible=feasible,
             status=state.status,
             target_node=state.request.target_node,
-            missing_layers=self._missing_at_target(state),
+            missing_layers=self._missing_at_target(state, cache),
             plan=[
                 PlanTransferView(
                     index=i,
@@ -275,8 +375,9 @@ class RoundManager:
                 )
                 for i, t in enumerate(plan)
             ],
+            verified_bytes=verified_bytes,
             attempts=list(state.attempts),
-            nodes=self._node_statuses(state),
+            nodes=self._node_statuses(state, cache),
             sources=self._source_usage(state),
             note=note,
         )
@@ -291,11 +392,14 @@ class RoundManager:
                 layers=[],
                 feasible=None,
                 status=None,
+                verified_bytes=0,
                 nodes=[],
                 sources={},
                 attempts=[],
             )
         state = self._round
+        cache = _VerifyCache(self.store)
+        nodes = self._node_statuses(state, cache)
         return StatusResponse(
             round_id=state.round_id,
             active=state.active,
@@ -304,7 +408,8 @@ class RoundManager:
             layers=state.request.layers,
             feasible=(state.status == "completed"),
             status=state.status,
-            nodes=self._node_statuses(state),
+            verified_bytes=cache.bytes_read,
+            nodes=nodes,
             sources=self._source_usage(state),
             attempts=list(state.attempts),
         )

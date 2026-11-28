@@ -153,6 +153,12 @@ class RoundResponse(BaseModel):
     target_node: str
     missing_layers: list[str] = Field(..., description="无解或中断后目标节点仍缺的层摘要")
     plan: list[PlanTransferView] = Field(..., description="本次求解得到的传输计划（实际按序执行）")
+    verified_bytes: int = Field(
+        ...,
+        description="本次规划为核对清单内层的长度与 SHA-256 实际读取的正文字节数"
+        "（同一副本一次规划最多读一遍；目标已有的完好层不再核对其他副本，"
+        "仓库可直发备齐时跳过中转副本）",
+    )
     attempts: list[AttemptReport] = Field(..., description="各次尝试（含中断）的实际执行记录")
     nodes: list[NodeStatus]
     sources: dict[str, SourceUsage]
@@ -167,6 +173,7 @@ class StatusResponse(BaseModel):
     layers: list[LayerSpec]
     feasible: bool | None
     status: Literal["completed", "interrupted", "infeasible"] | None
+    verified_bytes: int = Field(..., description="本次状态查询为核对各节点层实际读取的正文字节数")
     nodes: list[NodeStatus]
     sources: dict[str, SourceUsage]
     attempts: list[AttemptReport]

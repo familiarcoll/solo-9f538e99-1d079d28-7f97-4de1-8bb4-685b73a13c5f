@@ -36,6 +36,8 @@ class TransferResult:
     bytes_sent: int
     completed: bool
     interrupted: bool
+    #: 中断原因（断流 / 复制后校验失败）；正常完成为 None
+    reason: str | None = None
 
 
 class LocalStore:
@@ -77,39 +79,30 @@ class LocalStore:
                 h.update(chunk)
         return h.hexdigest()
 
-    def verify_blob(self, holder: str, digest: str, size: int) -> tuple[bool, str | None]:
-        """校验 holder 上的层是否存在、字节数与 SHA-256 均匹配。"""
+    def verify_blob(self, holder: str, digest: str, size: int) -> tuple[bool, str | None, int]:
+        """校验 holder 上的层是否存在、字节数与 SHA-256 均匹配。
+
+        返回 ``(是否通过, 失败原因, 实际验读字节数)``：文件不存在或长度不符时
+        不读正文（验读 0 字节）；需要核对内容时完整读一遍，验读字节数 = 文件实际长度。
+        """
         path = self._blob_path(holder, digest)
         if not os.path.isfile(path):
-            return False, "层文件不存在"
+            return False, "层文件不存在", 0
         actual_size = os.path.getsize(path)
         if actual_size != size:
-            return False, f"字节数不符: 期望 {size}, 实际 {actual_size}"
+            return False, f"字节数不符: 期望 {size}, 实际 {actual_size}", 0
         actual_digest = self.sha256_file(path)
         if actual_digest != digest:
-            return False, "SHA-256 校验失败"
-        return True, None
+            return False, "SHA-256 校验失败（内容已损坏）", actual_size
+        return True, None, actual_size
 
     def has_valid_layer(self, holder: str, digest: str, size: int) -> bool:
-        ok, _ = self.verify_blob(holder, digest, size)
+        ok, _, _ = self.verify_blob(holder, digest, size)
         return ok
 
     def registry_layer_size(self, digest: str) -> int | None:
         path = self._blob_path(REGISTRY, digest)
         return os.path.getsize(path) if os.path.isfile(path) else None
-
-    def list_validated(self, holder: str) -> set[str]:
-        """列出 holder 目录里文件名本身就是合法摘要的层（内容寻址，写入时已校验）。"""
-        if holder == REGISTRY:
-            directory = self.registry_dir
-        else:
-            directory = self.node_dirs[holder]
-        return {
-            name
-            for name in os.listdir(directory)
-            if re.fullmatch(r"[0-9a-f]{64}", name)
-            and os.path.isfile(os.path.join(directory, name))
-        }
 
     # ---------- 传输 ----------
 
@@ -125,6 +118,8 @@ class LocalStore:
 
         ``fail_after`` 给定时，发出这么多字节后模拟断流：目标上的半成品被丢弃，
         已发出的字节仍计入来源额度（由调用方记账）。目标已持有该层时直接短路。
+        复制完成后对临时文件做字节数 + SHA-256 复核，失败同样按中断处理：
+        丢弃临时文件并返回 ``interrupted=True``（``reason`` 说明具体原因）。
         """
         if destination == REGISTRY:
             raise PreheatError("仓库只出不进，不能作为传输目标")
@@ -165,16 +160,21 @@ class LocalStore:
         if interrupted:
             # 未收齐的层丢弃
             os.remove(part_path)
-            return TransferResult(source, destination, digest, size, bytes_sent, False, True)
+            return TransferResult(source, destination, digest, size, bytes_sent, False, True,
+                                  reason=f"断流：发出 {bytes_sent} 字节后连接中断")
 
-        # 先对临时文件做字节数 + SHA-256 校验，通过后再原子改名
+        # 先对临时文件做字节数 + SHA-256 校验，通过后再原子改名。
+        # 校验失败（例如来源副本在规划验证之后损坏）按中断处理：丢弃临时文件、
+        # 已发字节照计，由调用方记为 interrupted 并允许按剩余额度重试。
         actual_size = os.path.getsize(part_path)
         if actual_size != size:
             os.remove(part_path)
-            raise PreheatError(f"传输后校验失败: 字节数不符, 期望 {size}, 实际 {actual_size}")
+            return TransferResult(source, destination, digest, size, bytes_sent, False, True,
+                                  reason=f"复制后校验失败: 字节数不符, 期望 {size}, 实际 {actual_size}")
         if self.sha256_file(part_path) != digest:
             os.remove(part_path)
-            raise PreheatError("传输后校验失败: SHA-256 校验失败")
+            return TransferResult(source, destination, digest, size, bytes_sent, False, True,
+                                  reason="复制后校验失败: SHA-256 不匹配（来源副本已损坏）")
         os.replace(part_path, dst_path)
         return TransferResult(source, destination, digest, size, bytes_sent, True, False)
 
